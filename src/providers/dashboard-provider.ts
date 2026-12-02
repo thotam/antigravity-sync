@@ -264,9 +264,22 @@ export default class DashboardProvider {
                 case "applyExtensionSync": {
                     const { toInstall, toDelete } = message;
                     sendLoading("extensionSync", true);
-                    const needsReload = await this.controller.applyExtensionSync(toInstall || [], toDelete || []);
+                    const { needsReload, failedInstall, failedUninstall } = await this.controller.applyExtensionSync(toInstall || [], toDelete || []);
                     sendLoading("extensionSync", false);
-                    sendToast("success", "Extensions synced");
+                    if (failedInstall.length > 0 || failedUninstall.length > 0) {
+                        const parts: string[] = [];
+                        if (failedInstall.length > 0) {
+                            parts.push(`Install failed: ${failedInstall.join(", ")}`);
+                        }
+                        if (failedUninstall.length > 0) {
+                            parts.push(`Uninstall failed: ${failedUninstall.join(", ")}`);
+                        }
+                        const detail = parts.join(" | ");
+                        sendToast("error", detail);
+                        this.logger.warn(detail, true);
+                    } else {
+                        sendToast("success", "Extensions synced");
+                    }
                     if (needsReload) {
                         this.panel?.webview.postMessage({ type: "askReload" });
                     }
