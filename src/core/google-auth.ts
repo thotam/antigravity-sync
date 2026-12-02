@@ -30,6 +30,7 @@ export default class GoogleAuth {
     private context: ExtensionContext;
     private logger: Logger;
     private tokens: TokenData | null = null;
+    private refreshPromise: Promise<void> | null = null;
 
     constructor(logger: Logger, context: ExtensionContext) {
         this.logger = logger;
@@ -255,57 +256,107 @@ export default class GoogleAuth {
         };
     }
 
-    /** Refresh access token using refresh_token */
+    /** Check if an error is a transient network/TLS failure worth retrying */
+    private isTransientNetworkError(error: any): boolean {
+        const code = error?.code || error?.cause?.code;
+        if (
+            typeof code === "string" &&
+            [
+                "ECONNRESET",
+                "ETIMEDOUT",
+                "ECONNABORTED",
+                "EAI_AGAIN",
+                "ENOTFOUND",
+                "EPIPE",
+                "ERR_SOCKET_TIMEOUT",
+            ].includes(code)
+        ) {
+            return true;
+        }
+        const msg = String(error?.message || "");
+        return /ECONNRESET|ETIMEDOUT|timed out|socket hang up/i.test(msg);
+    }
+
+    /** Refresh access token using refresh_token (single-flight deduplicated across concurrent callers) */
     private async refreshAccessToken(): Promise<void> {
+        if (this.refreshPromise) {
+            return this.refreshPromise;
+        }
+        this.refreshPromise = this.performTokenRefresh().finally(() => {
+            this.refreshPromise = null;
+        });
+        return this.refreshPromise;
+    }
+
+    /** Execute token refresh with exponential backoff retry on transient network errors */
+    private async performTokenRefresh(): Promise<void> {
         if (!this.tokens?.refresh_token) {
             throw new Error("No refresh token available");
         }
+        const tokens = this.tokens;
 
         const params = new URLSearchParams({
             client_id: CLIENT_ID,
             client_secret: CLIENT_SECRET,
-            refresh_token: this.tokens.refresh_token,
+            refresh_token: tokens.refresh_token,
             grant_type: "refresh_token",
         });
 
-        try {
-            const data = await this.httpsPost(TOKEN_URL, params.toString());
-            const response = JSON.parse(data);
+        const maxRetries = 3;
+        let lastError: any;
 
-            if (response.error) {
-                // Refresh token invalid/revoked — need re-login
-                this.logger.warn(
-                    "Google session expired. Please login again.",
-                    true
-                );
-                this.tokens = null;
-                await this.context.secrets.delete(TOKEN_KEY);
-                throw new Error(
-                    `Refresh failed: ${response.error_description || response.error}`
-                );
-            }
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+                const data = await this.httpsPost(TOKEN_URL, params.toString());
+                const response = JSON.parse(data);
 
-            this.tokens.access_token = response.access_token;
-            this.tokens.expires_at =
-                Date.now() + response.expires_in * 1000;
-            // Refresh token is only returned on first auth, keep existing
-            if (response.refresh_token) {
-                this.tokens.refresh_token = response.refresh_token;
+                if (response.error) {
+                    // Refresh token invalid/revoked — need re-login
+                    this.logger.warn(
+                        "Google session expired. Please login again.",
+                        true
+                    );
+                    this.tokens = null;
+                    await this.context.secrets.delete(TOKEN_KEY);
+                    throw new Error(
+                        `Refresh failed: ${response.error_description || response.error}`
+                    );
+                }
+
+                tokens.access_token = response.access_token;
+                tokens.expires_at =
+                    Date.now() + response.expires_in * 1000;
+                // Refresh token is only returned on first auth, keep existing
+                if (response.refresh_token) {
+                    tokens.refresh_token = response.refresh_token;
+                }
+                await this.saveTokens();
+                this.logger.info("Access token refreshed successfully");
+                return;
+            } catch (error: any) {
+                lastError = error;
+                if (error.message?.includes("Refresh failed")) {
+                    throw error;
+                }
+                if (attempt < maxRetries && this.isTransientNetworkError(error)) {
+                    const delayMs = (attempt + 1) * 2000;
+                    this.logger.warn(
+                        `Token refresh network error (${error?.code || error?.message}); retrying in ${delayMs / 1000}s (${attempt + 1}/${maxRetries})...`
+                    );
+                    await new Promise((resolve) => setTimeout(resolve, delayMs));
+                    continue;
+                }
+                break;
             }
-            await this.saveTokens();
-            this.logger.info("Access token refreshed successfully");
-        } catch (error: any) {
-            if (error.message?.includes("Refresh failed")) {
-                throw error;
-            }
-            this.logger.error(
-                "Failed to refresh token",
-                "GoogleAuth.refreshAccessToken",
-                true,
-                error
-            );
-            throw error;
         }
+
+        this.logger.error(
+            "Failed to refresh token",
+            "GoogleAuth.refreshAccessToken",
+            true,
+            lastError
+        );
+        throw lastError;
     }
 
     /** Save tokens to SecretStorage */
@@ -339,6 +390,7 @@ export default class GoogleAuth {
                 hostname: parsed.hostname,
                 path: parsed.pathname + parsed.search,
                 method: "GET",
+                timeout: 10_000,
                 headers: {
                     Authorization: `Bearer ${token}`,
                 },
@@ -348,6 +400,13 @@ export default class GoogleAuth {
                 let data = "";
                 res.on("data", (chunk) => (data += chunk));
                 res.on("end", () => resolve(data));
+            });
+            req.on("timeout", () => {
+                req.destroy(
+                    Object.assign(new Error("HTTPS GET request timed out"), {
+                        code: "ETIMEDOUT",
+                    })
+                );
             });
             req.on("error", reject);
             req.end();
@@ -362,6 +421,7 @@ export default class GoogleAuth {
                 hostname: parsed.hostname,
                 path: parsed.pathname,
                 method: "POST",
+                timeout: 10_000,
                 headers: {
                     "Content-Type": "application/x-www-form-urlencoded",
                     "Content-Length": Buffer.byteLength(body),
@@ -372,6 +432,13 @@ export default class GoogleAuth {
                 let data = "";
                 res.on("data", (chunk) => (data += chunk));
                 res.on("end", () => resolve(data));
+            });
+            req.on("timeout", () => {
+                req.destroy(
+                    Object.assign(new Error("HTTPS POST request timed out"), {
+                        code: "ETIMEDOUT",
+                    })
+                );
             });
             req.on("error", reject);
             req.write(body);

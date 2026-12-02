@@ -1,7 +1,9 @@
 // SyncController — Read/write Antigravity IDE config files
 // Only supports Antigravity IDE 2.0+
 
-import { readFile, readdir, mkdir, writeFile } from "fs/promises";
+import { createWriteStream } from "fs";
+import { readFile, readdir, mkdir, writeFile, unlink, open } from "fs/promises";
+import * as https from "https";
 import * as os from "os";
 import * as path from "path";
 import {
@@ -291,16 +293,19 @@ export default class SyncController {
         }
     }
 
-    /** Get list of installed extensions (excluding built-in) */
+    /** Get list of installed extensions (excluding built-in), normalized to lowercase for gallery compatibility */
     private getExtensions(): string[] {
-        const excludeList =
-            workspace
-                .getConfiguration("antigravitysync")
-                .get<string[]>("excludeExtensions") || [];
+        const excludeSet = new Set(
+            (
+                workspace
+                    .getConfiguration("antigravitysync")
+                    .get<string[]>("excludeExtensions") || []
+            ).map((id) => id.toLowerCase())
+        );
         return extensions.all
             .filter((ext: Extension<any>) => !ext.packageJSON.isBuiltin)
-            .map((ext: Extension<any>) => ext.id)
-            .filter((id) => !excludeList.includes(id));
+            .map((ext: Extension<any>) => ext.id.toLowerCase())
+            .filter((id) => !excludeSet.has(id));
     }
 
     // ===== Snippets helpers =====
@@ -357,37 +362,373 @@ export default class SyncController {
     /** Compare local vs remote extensions — returns diff for provider confirmation */
     public getExtensionDiff(remoteList: string[]): { toInstall: string[]; toDelete: string[] } {
         const localList = this.getExtensions();
-        const localSet = new Set(localList);
-        const remoteSet = new Set(remoteList);
+        const localSet = new Set(localList.map((id) => id.toLowerCase()));
+        const normalizedRemote = remoteList.map((id) => id.toLowerCase());
+        const remoteSet = new Set(normalizedRemote);
 
         return {
-            toInstall: remoteList.filter((id) => !localSet.has(id)),
-            toDelete: localList.filter((id) => !remoteSet.has(id)),
+            toInstall: normalizedRemote.filter((id) => !localSet.has(id)),
+            toDelete: localList.filter((id) => !remoteSet.has(id.toLowerCase())),
         };
     }
 
     /** Apply extension sync — install/uninstall without confirm (provider already confirmed) */
-    public async applyExtensionSync(toInstall: string[], toDelete: string[]): Promise<boolean> {
+    public async applyExtensionSync(
+        toInstall: string[],
+        toDelete: string[]
+    ): Promise<{ needsReload: boolean; failedInstall: string[]; failedUninstall: string[] }> {
         let needsReload = false;
+        const failedInstall: string[] = [];
+        const failedUninstall: string[] = [];
 
-        for (const id of toDelete) {
+        for (const rawId of toDelete) {
+            const id = rawId.toLowerCase();
             try {
                 await commands.executeCommand("workbench.extensions.uninstallExtension", id);
                 needsReload = true;
             } catch (error) {
+                failedUninstall.push(id);
                 this.logger.error(`Failed to uninstall ${id}`, "applyExtensionSync", false, error);
             }
         }
 
-        for (const id of toInstall) {
+        for (const rawId of toInstall) {
+            const id = rawId.toLowerCase();
             try {
                 await commands.executeCommand("workbench.extensions.installExtension", id);
                 needsReload = true;
-            } catch (error) {
-                this.logger.error(`Failed to install ${id}`, "applyExtensionSync", false, error);
+            } catch {
+                this.logger.info(`Primary install failed for ${id}, trying VSIX fallback...`);
+                try {
+                    await this.installExtensionViaVsixFallback(id);
+                    needsReload = true;
+                } catch (fallbackError) {
+                    failedInstall.push(id);
+                    this.logger.error(`Failed to install ${id}`, "applyExtensionSync", false, fallbackError);
+                }
             }
         }
 
-        return needsReload;
+        return { needsReload, failedInstall, failedUninstall };
+    }
+
+    /** Fallback: download .vsix from VS Code Marketplace or Open VSX and install via Uri */
+    private async installExtensionViaVsixFallback(id: string): Promise<void> {
+        if (!/^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$/i.test(id)) {
+            throw new Error(`Invalid extension ID format: ${id}`);
+        }
+
+        const vsixUrl = await this.resolveVsixDownloadUrl(id);
+        if (!vsixUrl) {
+            throw new Error(`Could not find VSIX download URL for ${id}`);
+        }
+
+        const tempPath = path.join(os.tmpdir(), `${id}-${Date.now()}.vsix`);
+        try {
+            await this.httpsDownloadToFile(vsixUrl, tempPath, 200 * 1024 * 1024);
+            await this.verifyZipMagicBytes(tempPath);
+            await commands.executeCommand("workbench.extensions.installExtension", Uri.file(tempPath));
+            this.logger.info(`Installed ${id} via VSIX fallback`);
+        } finally {
+            await unlink(tempPath).catch(() => {});
+        }
+    }
+
+    /** Map current OS/arch to VS Code gallery targetPlatform */
+    private getTargetPlatform(): string | undefined {
+        const key = `${process.platform}-${process.arch}`;
+        const supported = new Set([
+            "win32-x64",
+            "win32-arm64",
+            "linux-x64",
+            "linux-arm64",
+            "linux-arm",
+            "darwin-x64",
+            "darwin-arm64",
+        ]);
+        if (!supported.has(key)) {
+            return undefined;
+        }
+        return key === "linux-arm" ? "linux-armhf" : key;
+    }
+
+    /** Query configured marketplace first, then fallback to the other gallery for .vsix URL */
+    private async resolveVsixDownloadUrl(id: string): Promise<string | null> {
+        const galleryUrl =
+            workspace
+                .getConfiguration("antigravity")
+                .get<string>("marketplaceExtensionGalleryServiceURL") || "";
+        const preferVsCodeMarketplace = galleryUrl.includes("marketplace.visualstudio.com");
+        const targetPlatform = this.getTargetPlatform();
+
+        const resolvers = preferVsCodeMarketplace
+            ? [
+                  () => this.lookupVsCodeMarketplace(id, targetPlatform),
+                  () => this.lookupOpenVsx(id, targetPlatform),
+              ]
+            : [
+                  () => this.lookupOpenVsx(id, targetPlatform),
+                  () => this.lookupVsCodeMarketplace(id, targetPlatform),
+              ];
+
+        for (const resolve of resolvers) {
+            const url = await resolve();
+            if (url) {
+                return url;
+            }
+        }
+        return null;
+    }
+
+    /** Look up .vsix download URL from VS Code Marketplace API */
+    private async lookupVsCodeMarketplace(
+        id: string,
+        targetPlatform?: string
+    ): Promise<string | null> {
+        try {
+            const queryBody = JSON.stringify({
+                filters: [
+                    {
+                        criteria: [
+                            { filterType: 8, value: "Microsoft.VisualStudio.Code" },
+                            { filterType: 7, value: id },
+                        ],
+                    },
+                ],
+                flags: 914,
+            });
+            const raw = await this.httpsRequestBuffer(
+                "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery",
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                        Accept: "application/json;api-version=3.0-preview.1",
+                        "Content-Length": String(Buffer.byteLength(queryBody)),
+                    },
+                    body: queryBody,
+                    maxBytes: 5 * 1024 * 1024,
+                }
+            );
+            const data = JSON.parse(raw.toString("utf8"));
+            const versions: any[] = data?.results?.[0]?.extensions?.[0]?.versions || [];
+            if (!Array.isArray(versions) || versions.length === 0) {
+                return null;
+            }
+
+            const isPreRelease = (v: any) =>
+                Array.isArray(v?.properties) &&
+                v.properties.some(
+                    (p: any) =>
+                        p.key === "Microsoft.VisualStudio.Code.PreRelease" && p.value === "true"
+                );
+            const stableVersions = versions.filter((v) => !isPreRelease(v));
+            const pool = stableVersions.length > 0 ? stableVersions : versions;
+
+            const chosen =
+                (targetPlatform && pool.find((v) => v.targetPlatform === targetPlatform)) ||
+                pool.find((v) => !v.targetPlatform || v.targetPlatform === "universal") ||
+                pool[0];
+
+            const files = chosen?.files;
+            if (Array.isArray(files)) {
+                const vsixFile = files.find(
+                    (f: any) => f.assetType === "Microsoft.VisualStudio.Services.VSIXPackage" && f.source
+                );
+                if (vsixFile?.source) {
+                    return vsixFile.source;
+                }
+            }
+        } catch (err) {
+            this.logger.info(`VS Code Marketplace lookup failed for ${id}: ${err}`);
+        }
+        return null;
+    }
+
+    /** Look up .vsix download URL from Open VSX API */
+    private async lookupOpenVsx(id: string, targetPlatform?: string): Promise<string | null> {
+        const dotIdx = id.indexOf(".");
+        if (dotIdx <= 0) {
+            return null;
+        }
+        const publisher = encodeURIComponent(id.slice(0, dotIdx));
+        const name = encodeURIComponent(id.slice(dotIdx + 1));
+        const endpoints = targetPlatform
+            ? [
+                  `https://open-vsx.org/api/${publisher}/${name}/${encodeURIComponent(targetPlatform)}/latest`,
+                  `https://open-vsx.org/api/${publisher}/${name}`,
+              ]
+            : [`https://open-vsx.org/api/${publisher}/${name}`];
+
+        for (const endpoint of endpoints) {
+            try {
+                const raw = await this.httpsRequestBuffer(endpoint, { maxBytes: 5 * 1024 * 1024 });
+                const data = JSON.parse(raw.toString("utf8"));
+                if (data?.files?.download) {
+                    return data.files.download;
+                }
+            } catch (err) {
+                this.logger.info(`Open VSX lookup failed for ${endpoint}: ${err}`);
+            }
+        }
+        return null;
+    }
+
+    /** Verify downloaded file begins with ZIP magic bytes (PK\x03\x04) */
+    private async verifyZipMagicBytes(filePath: string): Promise<void> {
+        const fh = await open(filePath, "r");
+        try {
+            const header = Buffer.alloc(4);
+            const { bytesRead } = await fh.read(header, 0, 4, 0);
+            if (bytesRead < 4 || header[0] !== 0x50 || header[1] !== 0x4b || header[2] !== 0x03 || header[3] !== 0x04) {
+                throw new Error("Downloaded file is not a valid VSIX/ZIP archive");
+            }
+        } finally {
+            await fh.close();
+        }
+    }
+
+    /** Perform HTTPS-only request returning Buffer with size limit and redirect handling */
+    private httpsRequestBuffer(
+        url: string,
+        opts: {
+            method?: string;
+            headers?: Record<string, string>;
+            body?: string;
+            maxRedirects?: number;
+            maxBytes?: number;
+        } = {}
+    ): Promise<Buffer> {
+        const maxRedirects = opts.maxRedirects ?? 5;
+        const maxBytes = opts.maxBytes ?? 10 * 1024 * 1024;
+        return new Promise((resolve, reject) => {
+            const parsed = new URL(url);
+            if (parsed.protocol !== "https:") {
+                reject(new Error(`Refusing non-HTTPS URL: ${parsed.protocol}`));
+                return;
+            }
+            const req = https.request(
+                {
+                    hostname: parsed.hostname,
+                    port: parsed.port || undefined,
+                    path: parsed.pathname + parsed.search,
+                    method: opts.method || "GET",
+                    timeout: 15_000,
+                    headers: {
+                        "User-Agent": "Antigravity-Sync",
+                        ...(opts.headers || {}),
+                    },
+                },
+                (res) => {
+                    const status = res.statusCode || 0;
+                    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && maxRedirects > 0) {
+                        res.resume();
+                        const nextUrl = new URL(res.headers.location, url).toString();
+                        this.httpsRequestBuffer(nextUrl, { maxRedirects: maxRedirects - 1, maxBytes })
+                            .then(resolve)
+                            .catch(reject);
+                        return;
+                    }
+                    if (status < 200 || status >= 300) {
+                        res.resume();
+                        reject(new Error(`HTTP ${status} for ${url}`));
+                        return;
+                    }
+                    const chunks: Buffer[] = [];
+                    let totalBytes = 0;
+                    res.on("data", (chunk: Buffer) => {
+                        totalBytes += chunk.length;
+                        if (totalBytes > maxBytes) {
+                            req.destroy(new Error(`Response exceeded max size (${maxBytes} bytes)`));
+                            return;
+                        }
+                        chunks.push(chunk);
+                    });
+                    res.on("end", () => resolve(Buffer.concat(chunks)));
+                }
+            );
+            req.on("timeout", () => {
+                req.destroy(new Error(`Request timed out for ${url}`));
+            });
+            req.on("error", reject);
+            if (opts.body) {
+                req.write(opts.body);
+            }
+            req.end();
+        });
+    }
+
+    /** Stream HTTPS-only download directly to disk with size limit and redirect handling */
+    private httpsDownloadToFile(
+        url: string,
+        destPath: string,
+        maxBytes: number,
+        maxRedirects = 5
+    ): Promise<void> {
+        return new Promise((resolve, reject) => {
+            const parsed = new URL(url);
+            if (parsed.protocol !== "https:") {
+                reject(new Error(`Refusing non-HTTPS download URL: ${parsed.protocol}`));
+                return;
+            }
+            const req = https.request(
+                {
+                    hostname: parsed.hostname,
+                    port: parsed.port || undefined,
+                    path: parsed.pathname + parsed.search,
+                    method: "GET",
+                    timeout: 30_000,
+                    headers: { "User-Agent": "Antigravity-Sync" },
+                },
+                (res) => {
+                    const status = res.statusCode || 0;
+                    if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && maxRedirects > 0) {
+                        res.resume();
+                        const nextUrl = new URL(res.headers.location, url).toString();
+                        this.httpsDownloadToFile(nextUrl, destPath, maxBytes, maxRedirects - 1)
+                            .then(resolve)
+                            .catch(reject);
+                        return;
+                    }
+                    if (status < 200 || status >= 300) {
+                        res.resume();
+                        reject(new Error(`HTTP ${status} downloading VSIX`));
+                        return;
+                    }
+
+                    const fileStream = createWriteStream(destPath);
+                    let totalBytes = 0;
+                    let settled = false;
+                    const fail = (err: Error) => {
+                        if (settled) { return; }
+                        settled = true;
+                        fileStream.destroy();
+                        req.destroy();
+                        reject(err);
+                    };
+
+                    res.on("data", (chunk: Buffer) => {
+                        totalBytes += chunk.length;
+                        if (totalBytes > maxBytes) {
+                            fail(new Error(`VSIX exceeded max size (${maxBytes} bytes)`));
+                        }
+                    });
+                    res.on("error", fail);
+                    fileStream.on("error", fail);
+                    fileStream.on("finish", () => {
+                        if (!settled) {
+                            settled = true;
+                            resolve();
+                        }
+                    });
+                    res.pipe(fileStream);
+                }
+            );
+            req.on("timeout", () => {
+                req.destroy(new Error(`Download timed out for ${url}`));
+            });
+            req.on("error", reject);
+            req.end();
+        });
     }
 }
